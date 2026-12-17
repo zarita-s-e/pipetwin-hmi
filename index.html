@@ -1115,7 +1115,8 @@
         builderInitialized: false,
 
         // Causal & Pan/Zoom State
-        trendUserZoomed: false,
+        trendFollowCursor: true,
+        trendSpanH: TREND_WINDOW_H,
         _suppressTrendZoomEvent: false,
         trendVisibleRange: { start: 0, end: TREND_WINDOW_H },
         trendCache: { stationIdx: -1, endHistIdx: -1, meas: [], pred: [] },
@@ -1352,27 +1353,45 @@
         return Math.max(0, Math.min(t, cap, state.numSteps - 1));
       }
 
-      function computeTrendDefaultWindow(t = state.t) {
+      function computeTrendWindow(t = state.t) {
+        const span = Math.max(6, Math.min(getMaxStep(), state.trendSpanH || TREND_WINDOW_H));
         if (state.forecast) {
-          return {
-            start: Math.max(0, state.forecast.t0_index - TREND_WINDOW_H),
-            end: state.forecast.t0_index + state.forecast.horizon_h,
-          };
+          const t0 = state.forecast.t0_index;
+          const fcstEnd = t0 + state.forecast.horizon_h;
+          const defaultSpan = fcstEnd - Math.max(0, t0 - TREND_WINDOW_H);
+          if (span >= defaultSpan - 1) {
+            return {
+              start: Math.max(0, t0 - TREND_WINDOW_H),
+              end: fcstEnd,
+            };
+          }
+          let end = Math.min(fcstEnd, Math.max(t + Math.round(span * 0.25), span));
+          let start = Math.max(0, end - span);
+          if (t < start) {
+            start = Math.max(0, t - Math.round(span * 0.25));
+            end = Math.min(fcstEnd, start + span);
+          }
+          return { start, end };
         }
-        return {
-          start: Math.max(0, t - TREND_WINDOW_H),
-          end: Math.max(t, 24),
-        };
+        const minEnd = Math.min(span, 24);
+        const end = Math.max(t, minEnd);
+        const start = Math.max(0, end - span);
+        return { start, end };
       }
 
       function updateTrendZoomButtonUI() {
         if (!el.btnTrendResetZoom) return;
-        if (state.trendUserZoomed) {
-          el.btnTrendResetZoom.textContent = '\u21BA 14d Live';
-          el.btnTrendResetZoom.className = 'px-1.5 py-0.5 rounded border border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B] text-[9.5px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors';
-        } else {
+        const s = Math.round(state.trendSpanH || TREND_WINDOW_H);
+        const spanLbl = (s >= 48 && s % 24 === 0) ? `${s / 24}d` : (s >= 48 ? `${(s / 24).toFixed(1)}d` : `${s}h`);
+        if (state.trendFollowCursor && Math.abs(s - TREND_WINDOW_H) <= 1) {
           el.btnTrendResetZoom.textContent = '14d Live';
           el.btnTrendResetZoom.className = 'px-1.5 py-0.5 rounded border border-[#323A45] bg-[#1E232A] hover:border-[#38BDF8] text-[#94A3B8] hover:text-[#E2E8F0] text-[9.5px] font-mono whitespace-nowrap shrink-0 transition-colors';
+        } else if (state.trendFollowCursor) {
+          el.btnTrendResetZoom.textContent = `${spanLbl} Live \u00B7 \u21BA14d`;
+          el.btnTrendResetZoom.className = 'px-1.5 py-0.5 rounded border border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8] text-[9.5px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors';
+        } else {
+          el.btnTrendResetZoom.textContent = '\u21BA 14d Live';
+          el.btnTrendResetZoom.className = 'px-1.5 py-0.5 rounded border border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B] text-[9.5px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors';
         }
       }
 
@@ -3851,14 +3870,15 @@
       // Zone 4 Tab A: Station Trend (t)
       // =========================================================================
       function resetTrendZoom() {
-        state.trendUserZoomed = false;
+        state.trendFollowCursor = true;
+        state.trendSpanH = TREND_WINDOW_H;
         updateTrendZoomButtonUI();
         updateTrendCursor(state.t);
       }
 
       function initTrendChart() {
         state.trendChart = echarts.init(el.chartTrend, null, { renderer: 'canvas' });
-        const initWin = computeTrendDefaultWindow(state.t);
+        const initWin = computeTrendWindow(state.t);
         state.trendVisibleRange = initWin;
 
         state._suppressTrendZoomEvent = true;
@@ -3981,26 +4001,78 @@
         }
 
         state.trendChart.on('datazoom', () => {
+          if (state._suppressTrendZoomEvent) return;
           const opt = state.trendChart.getOption();
           const dz = opt && Array.isArray(opt.dataZoom) && opt.dataZoom[0];
-          if (dz && Number.isFinite(dz.startValue) && Number.isFinite(dz.endValue)) {
-            state.trendVisibleRange = { start: dz.startValue, end: dz.endValue };
+          if (!dz || !Number.isFinite(dz.startValue) || !Number.isFinite(dz.endValue)) return;
+
+          const newStart = dz.startValue;
+          const newEnd = dz.endValue;
+          const newSpan = Math.max(6, newEnd - newStart);
+          const prevSpan = Math.max(6, state.trendVisibleRange.end - state.trendVisibleRange.start);
+          const fcst = isForecastStep(state.t);
+          const col = fcst ? COLORS.warn : COLORS.flow;
+
+          if (Math.abs(newSpan - prevSpan) > 0.5) {
+            state.trendSpanH = Math.max(6, Math.min(getMaxStep(), Math.round(newSpan)));
+            if (state.trendFollowCursor) {
+              const win = computeTrendWindow(state.t);
+              state.trendVisibleRange = win;
+              state._suppressTrendZoomEvent = true;
+              try {
+                state.trendChart.setOption({
+                  dataZoom: [{ id: 'trend-x-zoom', startValue: win.start, endValue: win.end }],
+                  series: [{}, {}, {}, {
+                    markLine: {
+                      lineStyle: { color: col, width: 1.5 },
+                      label: getCursorLabelOpt(state.t, win.end, col, win.start),
+                      data: [{ xAxis: state.t }],
+                    },
+                  }],
+                });
+              } finally {
+                state._suppressTrendZoomEvent = false;
+              }
+            } else {
+              state.trendVisibleRange = { start: newStart, end: newEnd };
+              state._suppressTrendZoomEvent = true;
+              try {
+                state.trendChart.setOption({
+                  series: [{}, {}, {}, {
+                    markLine: {
+                      lineStyle: { color: col, width: 1.5 },
+                      label: getCursorLabelOpt(state.t, newEnd, col, newStart),
+                      data: [{ xAxis: state.t }],
+                    },
+                  }],
+                });
+              } finally {
+                state._suppressTrendZoomEvent = false;
+              }
+            }
+          } else {
+            state.trendVisibleRange = { start: newStart, end: newEnd };
+            if (state.forecast) {
+              state.trendFollowCursor = (state.t >= newStart && state.t <= newEnd);
+            } else {
+              state.trendFollowCursor = (newEnd >= state.t - 2);
+            }
+            state._suppressTrendZoomEvent = true;
+            try {
+              state.trendChart.setOption({
+                series: [{}, {}, {}, {
+                  markLine: {
+                    lineStyle: { color: col, width: 1.5 },
+                    label: getCursorLabelOpt(state.t, newEnd, col, newStart),
+                    data: [{ xAxis: state.t }],
+                  },
+                }],
+              });
+            } finally {
+              state._suppressTrendZoomEvent = false;
+            }
           }
-          if (!state._suppressTrendZoomEvent) {
-            state.trendUserZoomed = true;
-            updateTrendZoomButtonUI();
-            const fcst = isForecastStep(state.t);
-            const col = fcst ? COLORS.warn : COLORS.flow;
-            state.trendChart.setOption({
-              series: [{}, {}, {}, {
-                markLine: {
-                  lineStyle: { color: col, width: 1.5 },
-                  label: getCursorLabelOpt(state.t, state.trendVisibleRange.end, col, state.trendVisibleRange.start),
-                  data: [{ xAxis: state.t }],
-                },
-              }],
-            });
-          }
+          updateTrendZoomButtonUI();
         });
 
         let trendDownPos = null;
@@ -4107,8 +4179,8 @@
           ],
         };
 
-        if (!state.trendUserZoomed) {
-          const win = computeTrendDefaultWindow(state.t);
+        if (state.trendFollowCursor) {
+          const win = computeTrendWindow(state.t);
           state.trendVisibleRange = win;
           opt.dataZoom = [{ id: 'trend-x-zoom', startValue: win.start, endValue: win.end }];
           opt.series[3].markLine.label = getCursorLabelOpt(state.t, win.end, isForecastStep(state.t) ? COLORS.warn : COLORS.flow, win.start);
@@ -4145,8 +4217,8 @@
           ],
         };
 
-        if (!state.trendUserZoomed) {
-          const win = computeTrendDefaultWindow(t);
+        if (state.trendFollowCursor) {
+          const win = computeTrendWindow(t);
           state.trendVisibleRange = win;
           opt.dataZoom = [{ id: 'trend-x-zoom', startValue: win.start, endValue: win.end }];
           opt.series[3].markLine.label = getCursorLabelOpt(t, win.end, col, win.start);
